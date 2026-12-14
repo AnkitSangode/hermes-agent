@@ -32,7 +32,7 @@ from agent.display import (
     _detect_tool_failure,
 )
 from agent.compression_marker import _COMPRESSION_MARKER_PREFIX
-from agent.interrupt_control import _REASON_USER_INTERRUPT, cancellation_metadata, interrupt_skip_wording
+from agent.interrupt_control import _REASON_USER_INTERRUPT, cancellation_cause, cancellation_metadata, interrupt_skip_wording
 from session_rules.turns import coalesce_tool_call_id
 from agent.onboarding import observe_tool_result as observe_onboarding_result
 from agent import plugin_live_notes, session_worktrees
@@ -318,7 +318,7 @@ class _ToolCallRef:
         result = json.dumps({"error": message, "status": "cancelled"}, ensure_ascii=False)
         self.emit_post(
             agent, result, duration_ms=int((time.time() - start_time) * 1000),
-            status="cancelled", error_type="keyboard_interrupt", error_message=message,
+            status="cancelled", error_type="keyboard_interrupt", error_message=message, cancellation=cancellation_cause(agent, started=True),
         )
         return result
 
@@ -875,8 +875,7 @@ _SEQUENTIAL_DEADLINE_EXEMPT_TOOLS = frozenset({"delegate_task", "manage_connecti
 
 
 def _abandoned_sequential_result(agent, ref: _ToolCallRef, message: str, result_cls, **outcome) -> _ManagedToolResult:
-    """Emit the terminal post_tool_call for a worker the sequential runner gave up on
-    (timeout / interrupt) and wrap ``message`` in its marker ``result_cls``."""
+    """Emit the terminal post_tool_call for a worker the sequential runner gave up on (timeout / interrupt); wrap ``message``."""
     ref.emit_post(agent, message, **outcome)
     return _ManagedToolResult(result=result_cls(message), args=ref.args, middleware_trace=ref.trace, blocked=False, dispatched=True)
 
@@ -988,14 +987,14 @@ def _run_sequential_tool_execution_middleware(
             )
             result_cls, outcome = _ToolCancelledResult, dict(
                 duration_ms=int((time.monotonic() - started) * 1000), status="cancelled",
-                error_type="tool_interrupted", error_message=f"Tool execution cancelled: {interrupt_reason}",
+                error_type="tool_interrupted", error_message=f"Tool execution cancelled: {interrupt_reason}", cancellation=cancellation_cause(agent, started=True),
             )
         else:
             assert timeout_s is not None  # only reachable when a deadline exists
             message = f"Error executing tool '{function_name}': timed out after {timeout_s:.1f}s"
             logger.warning("sequential tool %s timed out after %.1fs", function_name, timeout_s)
             result_cls, outcome = _ToolTimeoutResult, dict(
-                duration_ms=int(timeout_s * 1000), status="timeout", error_type="tool_timeout", error_message=message,
+                duration_ms=int(timeout_s * 1000), status="timeout", error_type="tool_timeout", error_message=message, cancellation=cancellation_cause(agent, started=True, issuer="timeout"),
             )
         abandoned = True
         if prepared is not None:
@@ -1327,9 +1326,8 @@ class _StartOrderGate:
 
 
 class _WorkerStartOnce:
-    """One worker's handle on the start-order gate: advances at most once, raising
-    ``_BatchAbandoned`` when the batch was abandoned. A callback means a real dispatch begins:
-    ``on_start`` records it under the lock ``abandon()`` takes, so an unrecorded slot never ran."""
+    """One worker's handle on the start-order gate: advances at most once, raising ``_BatchAbandoned`` when the batch was
+    abandoned. A callback = a real dispatch: ``on_start`` records it under the lock ``abandon()`` takes (unrecorded = never ran)."""
 
     def __init__(self, gate: _StartOrderGate, order: int, tool_name: str, on_start: Callable[[], Any]) -> None:
         self._gate, self._order, self._tool_name, self._on_start, self._advanced = gate, order, tool_name, on_start, False
@@ -1550,8 +1548,8 @@ def _unfinished_tool_result(agent, ref: _ToolCallRef, *, timed_out: bool, timeou
     if timed_out:
         suffix = f"{timeout_s:.1f}s" if timeout_s is not None else "the configured timeout"
         function_result = f"Error executing tool '{ref.name}': timed out after {suffix}"
-        outcome = dict(duration_ms=int((timeout_s or 0.0) * 1000), status="timeout", error_type="tool_timeout", error_message=function_result)
-        tool_duration, effect_disposition = float(timeout_s or 0.0), "unknown"
+        outcome = dict(duration_ms=int((timeout_s or 0.0) * 1000), status="timeout", error_type="tool_timeout", error_message=function_result, cancellation=cancellation_cause(agent, started=started, issuer="timeout"))
+        tool_duration, effect_disposition = float(timeout_s or 0.0), "unknown" if started else "none"
     elif agent._interrupt_requested:
         why = interrupt_skip_wording(agent)
         function_result = (f"[Tool execution interrupted — {ref.name} was already running, so its effects are unknown. "
@@ -1568,8 +1566,9 @@ def _unfinished_tool_result(agent, ref: _ToolCallRef, *, timed_out: bool, timeou
 
 
 def _append_batch_results(agent, messages: list, effective_task_id: str, batch: _ConcurrentBatch, budget: BudgetConfig) -> bool:
-    """Append every slot's result in original call order; returns False at the first
-    failed flush (the caller must stop the batch)."""
+    """Append every slot's result in original call order; False when any flush failed (the caller stops the batch). A failed
+    flush never drops a later sibling's real result: each still goes on the history, and none is reported as saved."""
+    all_flushed = True
     for i, pc in enumerate(batch.parsed_calls):
         r = batch.results[i]
         # A worker may finish between the deadline snapshot and this loop;
@@ -1592,7 +1591,8 @@ def _append_batch_results(agent, messages: list, effective_task_id: str, batch: 
             error_preview=lambda res: _multimodal_text_summary(res)[:200],
         )
         if committed is None:
-            return False
+            all_flushed = False
+            continue
         _persisted, display_function_result, risk_metadata = committed
 
         if agent._should_emit_quiet_tool_messages():
@@ -1602,7 +1602,7 @@ def _append_batch_results(agent, messages: list, effective_task_id: str, batch: 
             _print_tool_completed(agent, i + 1, tool_duration, _multimodal_text_summary(display_function_result))
 
         _emit_tool_complete_and_risk(agent, ref, display_function_result, risk_metadata, blocked)
-    return True
+    return all_flushed
 
 
 def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effective_task_id: str, api_call_count: int = 0, *, finalize: bool = True) -> None:
