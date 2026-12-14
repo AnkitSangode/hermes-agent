@@ -345,18 +345,16 @@ def _append_skipped_tool_results(
     """Append one ``tool`` result per unstarted call so the assistant tool-call turn never
     lacks matching results (role alternation). ``{name}`` in ``content`` is substituted with
     ``str.replace``, never ``str.format`` (a recorded reason may contain braces);
-    ``emit_cancelled_hook`` also emits the terminal ``post_tool_call`` (status=cancelled, the
-    interrupt's real issuer, phase ``not_started``) per call with ``hook_id`` overriding the hook's id; ``flush_stage`` flushes after each
+    ``emit_cancelled_hook`` also emits the terminal ``post_tool_call`` (status=cancelled, phase
+    ``not_started``) per call with ``hook_id`` overriding the hook's id; ``flush_stage`` flushes after each
     append and returns False on the first failed flush when ``stop_on_flush_failure``."""
     for tc in tool_calls:
         name = _tc_name(tc)
         result = content.replace("{name}", name)
         messages.append(make_tool_result_message(name, result, _pairing_tool_call_id(tc), effect_disposition="none"))
         if emit_cancelled_hook:
-            outcome = cancellation_metadata(agent, started=False)
-            outcome["error_message"] = f"Tool execution skipped. {interrupt_skip_wording(agent)}"
             _ToolCallRef(name, {}, effective_task_id, (hook_id or _pairing_tool_call_id)(tc), []).emit_post(
-                agent, result, status="cancelled", **outcome,
+                agent, result, status="cancelled", **cancellation_metadata(agent, started=False),
             )
         if flush_stage is not None:
             flushed = _flush_session_db_after_tool_progress(agent, messages, stage=f"{flush_stage} {name}")
@@ -1330,16 +1328,18 @@ class _StartOrderGate:
 
 class _WorkerStartOnce:
     """One worker's handle on the start-order gate: advances at most once, raising
-    ``_BatchAbandoned`` (instead of dispatching late) when the batch was abandoned."""
+    ``_BatchAbandoned`` when the batch was abandoned. A callback means a real dispatch begins:
+    ``on_start`` records it under the lock ``abandon()`` takes, so an unrecorded slot never ran."""
 
-    def __init__(self, gate: _StartOrderGate, order: int, tool_name: str) -> None:
-        self._gate, self._order, self._tool_name, self._advanced = gate, order, tool_name, False
+    def __init__(self, gate: _StartOrderGate, order: int, tool_name: str, on_start: Callable[[], Any]) -> None:
+        self._gate, self._order, self._tool_name, self._on_start, self._advanced = gate, order, tool_name, on_start, False
 
     def advance(self, callback=None) -> None:
         if self._advanced:
             return
         self._advanced = True
-        if not self._gate.begin_in_order(self._order, callback, tool_name=self._tool_name):
+        started = None if callback is None else lambda: (self._on_start(), callback())
+        if not self._gate.begin_in_order(self._order, started, tool_name=self._tool_name):
             raise _BatchAbandoned(self._tool_name)
 
 
@@ -1360,9 +1360,7 @@ class _ConcurrentBatch:
         self.gate = _StartOrderGate(_start_order_gate_timeout(timeout_s))
         self.authorization_gate = _ConcurrentToolAuthorizationGate()
         self.timed_out_indices: set[int] = set()
-        # Slots whose real dispatch began. Written inside the start-order gate's critical section, the
-        # same lock ``abandon()`` takes, so once the batch is abandoned a slot absent here never started.
-        self.started_indices: set[int] = set()
+        self.started_indices: set[int] = set()  # see ``_WorkerStartOnce``: absent after abandon() = never ran
 
     def _dispatch_worker(self, index: int, ref: _ToolCallRef, scope_block, start_gate: _WorkerStartOnce) -> Optional[_ToolOutcome]:
         """Run one call through the middleware and synthesize its slot outcome; ``None`` when
@@ -1374,15 +1372,6 @@ class _ConcurrentBatch:
         start = time.time()
         blocked = dispatched = False
         data_use: frozenset[str] = frozenset()
-
-        def begin_execution(callback=None) -> None:
-            # A callback means the authorized call is about to reach its executor (blocked calls advance
-            # without one); record that under the gate lock, before the call can act.
-            def started() -> None:
-                self.started_indices.add(index)
-                callback()
-            start_gate.advance(None if callback is None else started)
-
         try:
             managed = _run_agent_tool_execution_middleware(
                 agent,
@@ -1397,7 +1386,7 @@ class _ConcurrentBatch:
                 ),
                 scope_block=scope_block,
                 display_index=index + 1,
-                begin_execution=begin_execution,
+                begin_execution=start_gate.advance,
                 authorization_gate=self.authorization_gate,
                 emit_tool_start=resolve_invoke_tool_executor(agent, ref.name) is not None,
             )
@@ -1437,7 +1426,7 @@ class _ConcurrentBatch:
             if agent._interrupt_requested:
                 _interrupt_worker_tids(agent, [_worker_tid], reason=getattr(agent, "_tool_interrupt_reason", None))
             _set_worker_activity_callback(agent)
-            start_gate = _WorkerStartOnce(self.gate, start_order, pc.name)
+            start_gate = _WorkerStartOnce(self.gate, start_order, pc.name, lambda: self.started_indices.add(index))
             try:
                 outcome = self._dispatch_worker(index, pc.ref(self.effective_task_id), pc.scope_block, start_gate)
                 if outcome is not None:
@@ -1555,13 +1544,9 @@ class _ConcurrentBatch:
             executor.shutdown(wait=not abandon_executor, cancel_futures=abandon_executor)
 
 
-def _unfinished_tool_result(
-    agent, ref: _ToolCallRef, *, timed_out: bool, timeout_s: float | None, started: bool,
-) -> tuple[str, float, Optional[str]]:
-    """Synthesize the result for a slot no worker filled (deadline, interrupt, or a thread
-    that never returned), emit its terminal post_tool_call, and return
-    ``(function_result, tool_duration, effect_disposition)``. ``started``: the slot reached its
-    executor, so an interrupt leaves its effects unknown instead of proving it never ran."""
+def _unfinished_tool_result(agent, ref: _ToolCallRef, *, timed_out: bool, timeout_s: float | None, started: bool) -> tuple[str, float, Optional[str]]:
+    """Synthesize the result for a slot no worker filled (deadline, interrupt, or a thread that never returned),
+    emit its terminal post_tool_call; ``(function_result, tool_duration, effect_disposition)``. ``started`` = may have acted."""
     if timed_out:
         suffix = f"{timeout_s:.1f}s" if timeout_s is not None else "the configured timeout"
         function_result = f"Error executing tool '{ref.name}': timed out after {suffix}"
@@ -1569,11 +1554,9 @@ def _unfinished_tool_result(
         tool_duration, effect_disposition = float(timeout_s or 0.0), "unknown"
     elif agent._interrupt_requested:
         why = interrupt_skip_wording(agent)
-        if started:
-            function_result = (f"[Tool execution interrupted — {ref.name} was already running when the turn stopped, "
-                               f"so its effects are unknown. Check what it changed before repeating it. {why}]")
-        else:
-            function_result = f"[Tool execution cancelled — {ref.name} was skipped. {why}]"
+        function_result = (f"[Tool execution interrupted — {ref.name} was already running, so its effects are unknown. "
+                           f"Check what it changed before repeating it. {why}]") if started else (
+            f"[Tool execution cancelled — {ref.name} was skipped. {why}]")
         outcome = dict(status="cancelled", **cancellation_metadata(agent, started=started))
         tool_duration, effect_disposition = 0.0, "unknown" if started else "none"
     else:
