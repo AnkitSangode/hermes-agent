@@ -2,24 +2,28 @@
 fallback), the source router, and parallel/unified search across source
 adapters.
 
-Split out of ``tools/skills_hub.py``; hub state (cache dir, ``TapsManager``, JSON
-cache reads) is still read from there at call time.
+Hub state (cache dir, ``TapsManager``) is read from ``tools/skills_hub.py`` at call time.
 """
 
 from __future__ import annotations
 
-import logging
-import httpx
+import hashlib
 import json
+import logging
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+import httpx
+
 from tools.skills_hub_clawhub import ClawHubSource
 from tools.skills_hub_github import GitHubAuth, GitHubSource, _filter_results_by_provider, _provider_filter_of
 from tools.skills_hub_models import SkillMeta, SkillSource, TRUST_RANK, _dedupe_by_trust, hub
 from tools.skills_hub_official import HermesIndexSource, OptionalSkillSource
 from tools.skills_hub_skillssh import SkillsShSource
 from tools.skills_hub_sources import BrowseShSource, LobeHubSource, UrlSource, WellKnownSkillSource
+from utils import atomic_json_write, atomic_write_bytes, read_json_or_empty
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("tools.skills_hub")
@@ -29,56 +33,112 @@ HERMES_INDEX_TTL = 6 * 3600  # 6 hours
 
 
 def _hermes_index_cache_file() -> Path:
-    from tools.skills_hub import _index_cache_dir
-    return _index_cache_dir() / "hermes-index.json"
+    return hub()._index_cache_dir() / "hermes-index.json"
 
 
-def _load_hermes_index() -> Optional[dict]:
-    """Fetch the centralized skills index (docs site, rebuilt daily), cached
-    locally for HERMES_INDEX_TTL; on any failure serve the stale cache.
+@dataclass(frozen=True)
+class _Validator:
+    etag: str
+    at: float
+    sha256: str
 
-    Brotli is deliberately NOT negotiated: the index is tens of MB and httpx's
+
+def _read_validator(path: Path, body: bytes) -> _Validator | None:
+    raw = read_json_or_empty(path.with_suffix(".confirmed.json"))
+    etag, at = raw.get("etag"), raw.get("at")
+    if raw.get("url") != HERMES_INDEX_URL or not isinstance(at, (int, float)):
+        return None
+    if not isinstance(etag, str) or not etag or etag == "*" or not etag.isascii():
+        return None
+    # Another process can replace either file. Hash the bytes we parsed, not a second read of the path.
+    digest = hashlib.sha256(body).hexdigest()
+    return _Validator(etag, at, digest) if raw.get("sha256") == digest else None
+
+
+def _write_confirmed(path: Path, etag: str, digest: str) -> None:
+    try:
+        atomic_json_write(path.with_suffix(".confirmed.json"), {
+            "url": HERMES_INDEX_URL, "etag": etag, "at": time.time(), "sha256": digest,
+        })
+    except OSError as exc:
+        logger.debug("Hermes index confirmation write failed: %s", exc)
+
+
+@dataclass(frozen=True)
+class _DiskCopy:
+    body: dict
+    mtime: float
+    validator: _Validator | None
+
+
+def _read_index(path: Path) -> _DiskCopy | None:
+    try:
+        mtime = path.stat().st_mtime
+        body = path.read_bytes()
+        data = json.loads(body)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or "skills" not in data:
+        return None
+    # A recent download needs neither a sidecar read nor a hash of the whole index.
+    validator = _read_validator(path, body) if time.time() - mtime > HERMES_INDEX_TTL else None
+    return _DiskCopy(data, mtime, validator)
+
+
+def _fetch_index(etag: str) -> httpx.Response | None:
+    """Brotli is deliberately NOT negotiated: the index is tens of MB and httpx's
     streaming Brotli decoder (brotlicffi, pinned for Discord attachments) raises
     DecodingError on payloads this size — which surfaced as a silently empty
     Skills Hub. gzip/deflate first; the identity retry covers proxies that
     ignore the header and return Brotli anyway.
     """
-    from tools.skills_hub import _read_json_if_fresh
-    cache_file = _hermes_index_cache_file()
-    cached = _read_json_if_fresh(cache_file, HERMES_INDEX_TTL)
-    if cached is not None:
-        return cached
-    data = None
+    headers = {"If-None-Match": etag} if etag else {}
     for accept_encoding in ("gzip, deflate", "identity"):
         try:
-            resp = hub()._skills_hub_http_get(
+            return hub()._skills_hub_http_get(
                 HERMES_INDEX_URL, timeout=15,
-                headers={"Accept-Encoding": accept_encoding},
+                headers={**headers, "Accept-Encoding": accept_encoding},
             )
-            if resp.status_code != 200:
-                logger.debug("Hermes index fetch returned %d", resp.status_code)
-                return _load_stale_index_cache()
-            data = resp.json()
-            break
         except httpx.DecodingError as e:
             logger.debug("Hermes index decode failed (Accept-Encoding=%s): %s", accept_encoding, e)
-        except (httpx.HTTPError, json.JSONDecodeError) as e:
+        except httpx.HTTPError as e:
             logger.debug("Hermes index fetch failed: %s", e)
-            return _load_stale_index_cache()
-    if not isinstance(data, dict) or "skills" not in data:
-        return _load_stale_index_cache()
+            break
+    return None
+
+
+def _load_hermes_index() -> Optional[dict]:
+    """Revalidate a stale skills index, keeping the cached copy on any failure."""
+    path = _hermes_index_cache_file()
+    copy = _read_index(path)
+    validator = copy.validator if copy else None
+    if copy and time.time() - (validator.at if validator else copy.mtime) <= HERMES_INDEX_TTL:
+        return copy.body
+    cached = copy.body if copy else None
+    resp = _fetch_index(validator.etag if validator else "")
+    if resp is None:
+        return cached
+    if resp.status_code == 304 and validator:
+        _write_confirmed(path, validator.etag, validator.sha256)
+        return cached
+    if resp.status_code != 200:
+        logger.debug("Hermes index fetch returned %d", resp.status_code)
+        return cached
     try:
-        cache_file.parent.mkdir(parents=True, exist_ok=True)
-        cache_file.write_text(json.dumps(data), encoding="utf-8")
-    except OSError:
-        pass
+        data = resp.json()
+    except ValueError as exc:
+        logger.debug("Hermes index parse failed: %s", exc)
+        return cached
+    if not isinstance(data, dict) or "skills" not in data:
+        return cached
+    try:
+        body = json.dumps(data).encode()
+        atomic_write_bytes(path, body)
+        etag = resp.headers.get("ETag")
+        _write_confirmed(path, etag if isinstance(etag, str) else "", hashlib.sha256(body).hexdigest())
+    except OSError as exc:
+        logger.debug("Hermes index cache write failed: %s", exc)
     return data
-
-
-def _load_stale_index_cache() -> Optional[dict]:
-    """Fall back to the cache regardless of age when the network fetch fails."""
-    from tools.skills_hub import _read_json_if_fresh
-    return _read_json_if_fresh(_hermes_index_cache_file(), float("inf"))
 
 
 # External API sources the centralized index already covers; skipped when the
