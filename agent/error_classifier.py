@@ -212,13 +212,10 @@ _PAYLOAD_TOO_LARGE_PATTERNS = (
     "request exceeds the maximum size",
 )
 
-# Request-BODY byte caps that byte-limited gateways report as a 400 (not 413) in wordings the exact list
-# above misses: "RequestSize(bytes): 34021227, Limit(bytes): 33554432", "request body too large, must be
-# less than 20MB" (Novita), "Request size exceeds the limit of {0}" (Z.AI). Without a match they fell to
-# format_error or token-overflow, and an image-heavy session (large in bytes, small in tokens) re-sent
-# the same oversized history. A subject AND an overflow signal are both required so field-level length
-# complaints ("tools[0].description content length exceeds maximum allowed") stay out; a
-# response-scoped subject never matches, because shrinking the request cannot fix a large response.
+# Mask only the response subject: a separate request limit in the same error must still match.
+_RESPONSE_SIZE = re.compile(r"\bresponse(?:\s+|:\s*)(?:decoded\s+)?(?:body|payload|content[- ]length)\b")
+# Request caps also arrive as 400 or without status. Require size and overflow evidence together
+# so field-level validation errors stay out and explicit request limits can still fit images.
 _BYTE_SIZE_SUBJECT = re.compile(
     # The overflow verb must follow "... size" directly, so a parameter named there ("request size
     # parameter page_size exceeds the maximum of 100") is not the body.
@@ -1140,12 +1137,14 @@ def _by_error_code(c: _Ctx) -> Optional[Verdict]:
 
 
 def _by_message(c: _Ctx) -> Optional[Verdict]:
-    """Message patterns when no status code settled it; status-less usage
-    limits get the same disambiguation as 402."""
+    """Message patterns when no status settled it; usage limits use the same rules as 402."""
+    size_text = _RESPONSE_SIZE.sub(" ", c.msg)
     head = _first_match(c.msg, _MESSAGE_HEAD_RULES)
+    if head is _V_PAYLOAD_TOO_LARGE and size_text != c.msg:
+        head = _first_match(size_text, _MESSAGE_HEAD_RULES)
     if head is not None:
         return head
-    if _is_byte_size_limit_message(c.msg):
+    if _is_byte_size_limit_message(size_text):
         return _V_PAYLOAD_TOO_LARGE
     if any(p in c.msg for p in _LONG_QUOTA_WINDOW_PATTERNS):
         return _V_RATE_LIMIT if _has_usage_limit_transient_signal(c.msg, c.body, c.headers) else _V_BILLING
@@ -1584,9 +1583,10 @@ def _classify_400(c: _Ctx) -> Verdict:
         return _V_MALFORMED_TOOL_ARGS
     if any(p in msg for p in _ROLE_ALTERNATION_PATTERNS):
         return _V_ROLE_ALTERNATION
-    # Body byte cap before the invalid-body and token-overflow rules: Novita tags it
-    # INVALID_REQUEST_BODY and Z.AI's "request size exceeds the limit" trips "exceeds the limit".
-    if (any(p in msg for p in _PAYLOAD_TOO_LARGE_PATTERNS) and not _TOKEN_COUNT.search(msg) and not _NON_BYTE_MAX_SIZE.search(msg)) or _is_byte_size_limit_message(msg):
+    # Request byte caps precede invalid-body and token-overflow rules (Novita, Z.AI).
+    size_text = _RESPONSE_SIZE.sub(" ", msg)
+    literal = any(p in size_text for p in _PAYLOAD_TOO_LARGE_PATTERNS)
+    if (literal and not _TOKEN_COUNT.search(msg) and not _NON_BYTE_MAX_SIZE.search(msg)) or _is_byte_size_limit_message(size_text):
         return _V_PAYLOAD_TOO_LARGE
     # Invalid API key reported as 400 (xAI ``invalid-argument``, Google ``INVALID_ARGUMENT`` +
     # ``API_KEY_INVALID``): the credential is bad, so rotate/fall back as a 401 would. Must precede
