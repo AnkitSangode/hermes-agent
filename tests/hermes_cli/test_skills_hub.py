@@ -285,6 +285,30 @@ def test_resolve_keeps_catalog_meta_when_later_sources_do_not_fetch():
     assert matched.__class__ is CatalogSource
 
 
+def test_inspect_labels_preview_and_lists_other_files_literally(monkeypatch):
+    from hermes_cli import skills_hub
+    from tools.skills_hub_models import SkillBundle, SkillMeta
+
+    files: dict[str, str | bytes] = {
+        "SKILL.md": "line\n" * 49 + "last shown\nnot shown",
+        "scripts/[bold]run[/bold].py": "script body",
+        "notes/:sunny:.txt": "note body",
+    }
+    meta = SkillMeta("example", "metadata", "test", "example/id", "community")
+    bundle = SkillBundle("example", files, "test", meta.identifier, "community")
+    monkeypatch.setattr(skills_hub, "_sources", list)
+    monkeypatch.setattr(skills_hub, "_resolve_identifier", lambda *_: (meta.identifier, meta, bundle, None))
+    sink = StringIO()
+    skills_hub.do_inspect(meta.identifier, Console(file=sink, width=100, color_system=None))
+
+    output = sink.getvalue()
+    assert "SKILL.md (first 50 lines)" in output
+    assert "last shown" in output and "not shown" not in output
+    assert "scripts/[bold]run[/bold].py" in output and "notes/:sunny:.txt" in output
+    assert "script body" not in output and "note body" not in output
+    assert output.count("SKILL.md") == 1
+
+
 def test_inspect_reuses_one_ssrf_safe_client_for_metadata_and_bundle(monkeypatch, tmp_path):
     """A preview's (and an install's) sequential resolver calls must share one guarded connection pool."""
     import hermes_cli.skills_hub as cli_hub

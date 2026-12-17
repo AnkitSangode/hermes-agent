@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
@@ -508,7 +509,14 @@ def do_inspect(identifier: str, console: Optional[Console] = None) -> None:
     c.print(Panel("\n".join(info_lines), title=f"Skill: {meta.name}"))
     preview = _skill_md_preview(bundle)
     if preview is not None:
-        c.print(Panel(preview, title="SKILL.md Preview", subtitle="hermes skills install <id> to install"))
+        c.print(Panel(preview, title="SKILL.md (first 50 lines)",
+                      subtitle="hermes skills install <id> to install"))
+    other_files = sorted(bundle.files.keys() - {"SKILL.md"}) if bundle else []
+    if other_files:
+        c.print("[bold]Other files in this bundle:[/]")
+        for name in other_files:
+            label = name if name.isprintable() else repr(name)
+            c.print(f"  {escape(label)}", emoji=False)
     c.print()
 
 
