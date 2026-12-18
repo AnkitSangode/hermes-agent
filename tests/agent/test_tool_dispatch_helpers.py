@@ -144,6 +144,7 @@ class TestMakeToolResultMessage:
         ("connectors__artifacts__SEND_FEEDBACK", SAMPLE_LONG_TEXT, False),
         ("connectors__linear__READ", SAMPLE_LONG_TEXT, False),
         ("connectors__stripe_mcp__LIST_CUSTOMERS", SAMPLE_LONG_TEXT, False),
+        ("connectors__slack__FETCH_CONVERSATION_HISTORY", SAMPLE_LONG_TEXT, False),
         ("connectors__gmail__FETCH_EMAILS", SAMPLE_LONG_TEXT, True),
         ("connectors__GMAIL__GMAIL_FETCH_EMAILS", SAMPLE_LONG_TEXT, True),
         ("connectors__intercom_mcp__SEARCH_CONVERSATIONS", SAMPLE_LONG_TEXT, True),
