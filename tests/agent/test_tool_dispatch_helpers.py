@@ -143,8 +143,14 @@ class TestMakeToolResultMessage:
         ("connectors__artifacts__PUBLISH", SAMPLE_LONG_TEXT, False),
         ("connectors__artifacts__SEND_FEEDBACK", SAMPLE_LONG_TEXT, False),
         ("connectors__linear__READ", SAMPLE_LONG_TEXT, False),
+        ("connectors__stripe_mcp__LIST_CUSTOMERS", SAMPLE_LONG_TEXT, False),
+        ("connectors__gmail__FETCH_EMAILS", SAMPLE_LONG_TEXT, True),
+        ("connectors__GMAIL__GMAIL_FETCH_EMAILS", SAMPLE_LONG_TEXT, True),
+        ("connectors__intercom_mcp__SEARCH_CONVERSATIONS", SAMPLE_LONG_TEXT, True),
+        ("connectors__some_new_app__READ", SAMPLE_LONG_TEXT, True),
+        ("connectors__gmail__FETCH_EMAILS", '{"messages": []}', False),
     ])
-    def test_artifacts_tools_that_return_other_peoples_text_are_wrapped(self, name, content, wrapped):
+    def test_connector_tools_strangers_can_write_into_are_wrapped(self, name, content, wrapped):
         result = make_tool_result_message(name, content, "call_artifacts")["content"]
         assert result.startswith(f'<untrusted_tool_result source="{name}">') is wrapped
         assert content in result

@@ -479,6 +479,16 @@ _UNTRUSTED_TOOL_NAMES = frozenset({"web_extract", "web_search"})
 _UNTRUSTED_TOOL_PREFIXES = ("browser_", "mcp_")
 # Hosted Artifacts tools that return what other people wrote: page text, titles, llms.md, SQLite rows, comments.
 _UNTRUSTED_ARTIFACTS_TOOLS = frozenset({"READ", "LIST", "DB", "COMMENTS"})
+# Hosted connectors whose content comes from the user's teammates or their own account data (`_mcp` suffix
+# dropped). Every other connector is wrapped: strangers can put text in its results (inbound mail, calendar
+# invites, shared files, public posts, customer chats, job applications), and so can an unreviewed new one.
+_TRUSTED_CONNECTORS = frozenset({
+    "airtable", "apollo", "asana", "attio", "better_stack", "canva", "clickhouse", "cloudflare", "confluence",
+    "customerio", "datadog", "dynamics365", "figma", "googletasks", "hubspot", "jira", "linear", "metabase",
+    "microsoft_power_bi", "microsoft_todo", "mintlify", "neon", "notion", "onenote", "pandadoc", "peopledatalabs",
+    "posthog", "prisma", "railway", "ramp", "resend", "semrush", "sendgrid", "sentry", "share_point", "shopify",
+    "stripe", "supabase", "todoist", "turso", "vercel",
+})
 _UNTRUSTED_WRAP_MIN_CHARS = 32
 
 # Case-insensitive so a differently-cased tag can't forge or prematurely close the boundary.
@@ -487,18 +497,19 @@ _DELIMITER_TOKEN_RE = re.compile(r"untrusted_tool_result", re.IGNORECASE)
 
 def _is_untrusted_tool(name: Optional[str]) -> bool:
     return bool(name) and (
-        name in _UNTRUSTED_TOOL_NAMES or name.startswith(_UNTRUSTED_TOOL_PREFIXES) or _is_untrusted_artifacts_tool(name)
+        name in _UNTRUSTED_TOOL_NAMES or name.startswith(_UNTRUSTED_TOOL_PREFIXES) or _is_untrusted_connector_tool(name)
     )
 
 
-def _is_untrusted_artifacts_tool(name: str) -> bool:
+def _is_untrusted_connector_tool(name: str) -> bool:
     # The gateway matches the connector in any case and retries a slug that keeps its ARTIFACTS_ prefix.
     parsed = parse_connector_name(name)
-    return (
-        parsed is not None
-        and parsed.connector.lower() == "artifacts"
-        and parsed.tool.upper().removeprefix("ARTIFACTS_") in _UNTRUSTED_ARTIFACTS_TOOLS
-    )
+    if parsed is None:
+        return False
+    connector = parsed.connector.lower()
+    if connector == "artifacts":
+        return parsed.tool.upper().removeprefix("ARTIFACTS_") in _UNTRUSTED_ARTIFACTS_TOOLS
+    return connector.removesuffix("_mcp") not in _TRUSTED_CONNECTORS
 
 
 def untrusted_batch_entry(name: str, args: Any) -> Optional[str]:
